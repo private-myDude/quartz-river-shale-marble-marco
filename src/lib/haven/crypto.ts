@@ -74,6 +74,7 @@ export async function decryptBuffer(
 async function ecdhAesKey(
   privateKey: CryptoKey,
   publicKey: CryptoKey,
+  salt: Uint8Array<ArrayBuffer>,
 ): Promise<CryptoKey> {
   const bits = await crypto.subtle.deriveBits(
     { name: "ECDH", public: publicKey },
@@ -82,7 +83,7 @@ async function ecdhAesKey(
   );
   const hkdf = await crypto.subtle.importKey("raw", bits, "HKDF", false, ["deriveKey"]);
   return crypto.subtle.deriveKey(
-    { name: "HKDF", hash: "SHA-256", salt: randomBytes(32), info: WRAP_INFO },
+    { name: "HKDF", hash: "SHA-256", salt, info: WRAP_INFO },
     hkdf,
     AES_ALG,
     false,
@@ -92,6 +93,8 @@ async function ecdhAesKey(
 
 export type WrappedVideoKey = {
   ephemeralPublic: string;
+  /** HKDF salt. Both sides must use the same one, so it travels with the key. */
+  salt: string;
   iv: string;
   ciphertext: string;
 };
@@ -101,11 +104,13 @@ export async function wrapVideoKeyForRecipient(
   recipientPublic: CryptoKey,
 ): Promise<string> {
   const ephemeral = await generateIdentityKeyPair();
-  const wrapKey = await ecdhAesKey(ephemeral.privateKey, recipientPublic);
+  const salt = randomBytes(32);
+  const wrapKey = await ecdhAesKey(ephemeral.privateKey, recipientPublic, salt);
   const raw = await crypto.subtle.exportKey("raw", videoKey);
   const { iv, ciphertext } = await encryptBuffer(wrapKey, raw);
   const payload: WrappedVideoKey = {
     ephemeralPublic: await exportPublicKey(ephemeral.publicKey),
+    salt: bufToB64(salt),
     iv: bufToB64(iv),
     ciphertext: bufToB64(ciphertext),
   };
@@ -116,9 +121,13 @@ export async function unwrapVideoKey(
   wrappedJson: string,
   recipientPrivate: CryptoKey,
 ): Promise<CryptoKey> {
-  const wrapped = JSON.parse(wrappedJson) as WrappedVideoKey;
+  const wrapped = JSON.parse(wrappedJson) as Partial<WrappedVideoKey>;
+  if (!wrapped.ephemeralPublic || !wrapped.salt || !wrapped.iv || !wrapped.ciphertext) {
+    // Envelopes sealed before the salt was carried along can never be opened.
+    throw new Error("Unreadable envelope");
+  }
   const ephemeralPublic = await importPublicKey(wrapped.ephemeralPublic);
-  const wrapKey = await ecdhAesKey(recipientPrivate, ephemeralPublic);
+  const wrapKey = await ecdhAesKey(recipientPrivate, ephemeralPublic, new Uint8Array(b64ToBuf(wrapped.salt)));
   const raw = await decryptBuffer(wrapKey, b64ToBuf(wrapped.iv), b64ToBuf(wrapped.ciphertext));
   return crypto.subtle.importKey("raw", raw, AES_ALG, true, ["encrypt", "decrypt"]);
 }

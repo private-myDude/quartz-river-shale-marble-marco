@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
 import { authEnabled } from "@/lib/auth/client";
@@ -16,6 +16,7 @@ import {
 import {
   bootstrapVault,
   getLockConfig,
+  getSessionKeys,
   isUnlocked,
   lockSession,
   type LockConfig,
@@ -27,7 +28,7 @@ import { readPrefs, setPrefs } from "./prefs";
 import { writeBackupToFolder } from "./cloud";
 import { flushOutbox } from "./outbox";
 import { enablePush, notifyNewClip, registerHavenWorker, syncWorkerNames } from "./notify";
-import { shredPeerCopies } from "./signal";
+import { sendSealedHeader, shredPeerCopies } from "./signal";
 import { clearSignupName, readSignupName } from "./signup-name";
 
 async function ensureLocalIdentity(fallbackName: string): Promise<LocalIdentity> {
@@ -87,7 +88,7 @@ export function useHavenSession() {
       setCircles([]);
       return;
     }
-    await consumePendingInvite();
+    const inviter = await consumePendingInvite();
     const [nextFriends, nextCircles, ident] = await Promise.all([
       loadFriends(),
       loadCircles(),
@@ -96,7 +97,22 @@ export function useHavenSession() {
     setFriends(nextFriends);
     setCircles(nextCircles);
     if (ident.handle) setIdentity(ident);
-  }, []);
+    // Tell the inviter we accepted, so they see us in Family too (sealed, like any intro).
+    if (inviter?.publicKey && user?.id) {
+      void sendSealedHeader({
+        recipientId: inviter.userId,
+        recipientPublicKey: inviter.publicKey,
+        header: {
+          v: 1,
+          purpose: "intro-ack",
+          senderId: user.id,
+          senderHandle: ident.handle,
+          senderName: ident.displayName,
+          senderPublicKey: getSessionKeys().publicKey,
+        },
+      }).catch(() => undefined);
+    }
+  }, [user?.id]);
 
   useEffect(() => {
     void refreshLock();
@@ -127,6 +143,8 @@ export function useHavenSession() {
     });
   }, [profileQuery.data]);
 
+  const pickingUp = useRef(new Set<string>());
+
   const inboxQuery = useQuery({
     queryKey: ["haven", "inbox", user?.id],
     enabled: !!user && !isPending && unlocked,
@@ -136,13 +154,18 @@ export function useHavenSession() {
 
   useEffect(() => {
     if (!unlocked || !inboxQuery.data?.length || !user) return;
-    let cancelled = false;
-    (async () => {
+    // Pickup deletes the envelope on the server, so a picked-up payload must
+    // always be ingested, even if a newer poll has started meanwhile. Track
+    // in-flight ids so overlapping polls never pick up the same one twice.
+    const items = inboxQuery.data.filter((item) => !pickingUp.current.has(item.id));
+    if (!items.length) return;
+    for (const item of items) pickingUp.current.add(item.id);
+    void (async () => {
       let newClips = 0;
-      for (const item of inboxQuery.data) {
+      for (const item of items) {
         try {
           const payload = await relayPickup(item.id);
-          if (!payload || cancelled) continue;
+          if (!payload) continue;
           const stored = await ingestIncomingEnvelope({
             id: payload.id,
             senderId: payload.senderId,
@@ -157,20 +180,17 @@ export function useHavenSession() {
           if (stored && isPlayable(stored.kind)) newClips += 1;
         } catch {
           /* pickup is best-effort; next poll retries */
+        } finally {
+          pickingUp.current.delete(item.id);
         }
       }
-      if (!cancelled) {
-        await refreshVideos();
-        await refreshGraph();
-        await qc.invalidateQueries({ queryKey: ["haven", "inbox"] });
-        if (newClips && typeof document !== "undefined" && document.hidden) {
-          void notifyNewClip(newClips === 1 ? "New clip in Haven" : `${newClips} new clips in Haven`);
-        }
+      await refreshVideos();
+      await refreshGraph();
+      await qc.invalidateQueries({ queryKey: ["haven", "inbox"] });
+      if (newClips && typeof document !== "undefined" && document.hidden) {
+        void notifyNewClip(newClips === 1 ? "New clip in Haven" : `${newClips} new clips in Haven`);
       }
     })();
-    return () => {
-      cancelled = true;
-    };
   }, [inboxQuery.data, unlocked, user, refreshVideos, refreshGraph, qc]);
 
   useEffect(() => {

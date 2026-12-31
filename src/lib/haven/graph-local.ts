@@ -131,14 +131,15 @@ export async function outgoingIds(): Promise<string[]> {
   return (await unsealFromKv<string[]>(OUTGOING_KEY)) ?? [];
 }
 
-export async function consumePendingInvite(): Promise<void> {
-  if (typeof sessionStorage === "undefined") return;
+/** Adds the inviter from an accepted invite link; returns them so the caller can tell them. */
+export async function consumePendingInvite(): Promise<PendingInvite | null> {
+  if (typeof sessionStorage === "undefined") return null;
   const raw = sessionStorage.getItem(PENDING_INVITE_KEY);
-  if (!raw) return;
+  if (!raw) return null;
   sessionStorage.removeItem(PENDING_INVITE_KEY);
   try {
     const row = JSON.parse(raw) as PendingInvite;
-    if (!row.userId) return;
+    if (!row.userId) return null;
     await upsertFriend({
       userId: row.userId,
       handle: row.handle || "friend",
@@ -147,8 +148,9 @@ export async function consumePendingInvite(): Promise<void> {
       status: "accepted",
       friendshipId: crypto.randomUUID(),
     });
+    return row;
   } catch {
-    /* ignore */
+    return null;
   }
 }
 

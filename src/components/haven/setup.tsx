@@ -25,7 +25,10 @@ export function SetupFlow({
   onDone: () => void;
 }) {
   const [step, setStep] = useState<0 | 1 | 2 | 3>(0);
-  const [name, setName] = useState(displayName);
+  const [typedName, setTypedName] = useState<string | null>(null);
+  // Until they type, follow the prop: the saved name can arrive after first render.
+  const name = typedName ?? (displayName === "You" ? "" : displayName);
+  const setName = setTypedName;
   const [pin, setPin] = useState("");
   const [pin2, setPin2] = useState("");
   const [confirming, setConfirming] = useState(false);

@@ -96,7 +96,25 @@ async function openSession(vaultKey: CryptoKey) {
   return identity.publicKey;
 }
 
-export async function bootstrapVault(): Promise<string> {
+let bootstrapping: Promise<string> | null = null;
+
+/**
+ * Opens (or on first run creates) this device's vault and identity keys.
+ * Single-flight: overlapping callers share one run. Two concurrent first runs
+ * used to mint two different key pairs, so the server could hold one public
+ * key while this phone kept the other's private key and nothing decrypted.
+ */
+export function bootstrapVault(): Promise<string> {
+  if (sessionVaultKey && sessionPublicB64) return Promise.resolve(sessionPublicB64);
+  if (!bootstrapping) {
+    bootstrapping = bootstrapVaultOnce().finally(() => {
+      bootstrapping = null;
+    });
+  }
+  return bootstrapping;
+}
+
+async function bootstrapVaultOnce(): Promise<string> {
   if (sessionVaultKey && sessionPublicB64) return sessionPublicB64;
 
   const lock = await getLockConfig();
