@@ -239,7 +239,7 @@ export function useHavenSession() {
       }
       setVaultError(message);
     }
-  }, [profileQuery.data, qc, refreshVideos, refreshGraph, user]);
+  }, [qc, refreshVideos, refreshGraph, user]);
 
   useEffect(() => {
     if (!user || isPending) return;

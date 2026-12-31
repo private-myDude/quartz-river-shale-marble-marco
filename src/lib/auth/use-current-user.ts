@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { authClient, authEnabled } from "./client";
 
 /** Normalized user shape used across the app, auth on or off. */
@@ -59,18 +60,24 @@ export function useCurrentUserState(): CurrentUserState {
   // eslint-disable-next-line react-hooks/rules-of-hooks -- authEnabled is constant for the app's lifetime
   const { data, isPending } = authClient.useSession();
   const user = data?.user;
-  return {
-    user: user
-      ? {
-          id: user.id,
-          displayName: user.name ?? null,
-          primaryEmail: user.email ?? null,
-          profileImageUrl: user.image ?? null,
-          isDevFallback: false,
-        }
-      : null,
-    isPending,
-  };
+  // Keep the same object while the signed-in user is unchanged: callers put
+  // `user` in effect dependencies, and a fresh object every render re-runs them
+  // endlessly (the vault bootstrap looped on it).
+  // eslint-disable-next-line react-hooks/rules-of-hooks -- authEnabled is constant for the app's lifetime
+  const appUser = useMemo<AppUser | null>(
+    () =>
+      user
+        ? {
+            id: user.id,
+            displayName: user.name ?? null,
+            primaryEmail: user.email ?? null,
+            profileImageUrl: user.image ?? null,
+            isDevFallback: false,
+          }
+        : null,
+    [user?.id, user?.name, user?.email, user?.image],
+  );
+  return { user: appUser, isPending };
 }
 
 /**
