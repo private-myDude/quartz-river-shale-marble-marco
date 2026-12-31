@@ -87,16 +87,22 @@ export function YouScreen({
       toast("Handle must be 3–20 letters or numbers");
       return;
     }
+    const nextPhone = phone.trim() ? normalizePhone(phone) : undefined;
+    if (phone.trim() && !nextPhone) {
+      toast("That mobile number doesn’t look right");
+      return;
+    }
     setBusy(true);
     try {
-      await saveIdentity({ handle: nextHandle, displayName: name.trim() });
+      // Server first: if the handle is taken, this phone must not keep it.
       await updateProfile({
         data: {
           defaultTtl: ttl,
-          phone: phone ? normalizePhone(phone) : undefined,
+          phone: nextPhone,
           handleHash: await hashHandle(nextHandle),
         },
       });
+      await saveIdentity({ handle: nextHandle, displayName: name.trim() });
       toast("Profile saved");
       onChanged();
     } catch (err) {
@@ -158,7 +164,7 @@ export function YouScreen({
   const showFileTools = prefs.cloudTarget === "file" || nativeCloud;
 
   return (
-    <div className="flex flex-col gap-8 px-5 pb-32 pt-6">
+    <div className="flex flex-col gap-8 px-5 pb-[calc(9rem+env(safe-area-inset-bottom))] pt-6">
       <header className="flex items-start justify-between gap-3">
         <div>
           <h1 className="text-2xl font-medium tracking-tight">You</h1>

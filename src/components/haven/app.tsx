@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { RedirectToSignIn } from "@/lib/auth/gates";
 import { encryptAndStoreVideo, sealClip, videosForPeer } from "@/lib/haven/vault";
@@ -7,7 +7,6 @@ import { canSendNow, queueSeal } from "@/lib/haven/outbox";
 import { readPrefs } from "@/lib/haven/prefs";
 import {
   groupPeerId,
-  isGroupPeer,
   parseGroupId,
   SELF_PEER,
   type MediaKind,
@@ -36,6 +35,7 @@ export function HavenApp() {
 
   // Load the conversation's clips so the camera can show them along the bottom.
   useEffect(() => {
+    setCameraClips([]);
     if (!cameraFor) return;
     let cancelled = false;
     void videosForPeer(cameraFor).then((clips) => {
@@ -48,6 +48,22 @@ export function HavenApp() {
 
   const { user, isPending, profile, needsLock, lockKnown, unlocked, friends, circles, videos, latest } =
     session;
+
+  // Keep an open conversation (and the camera's clip strip) in step with new
+  // arrivals, receipts and deletions instead of a snapshot from when it opened.
+  useEffect(() => {
+    const peer = threadId ?? cameraFor;
+    if (!peer) return;
+    let cancelled = false;
+    void videosForPeer(peer).then((clips) => {
+      if (cancelled) return;
+      if (threadId) setThreadVideos(clips);
+      else setCameraClips(clips);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [videos, threadId, cameraFor]);
   const myInbox = videos.filter((v) => !v.outgoing && !v.viewedAt).length;
 
   const threadName = useMemo(() => {
@@ -57,6 +73,37 @@ export function HavenApp() {
     if (gid) return circles.find((c) => c.id === gid)?.name ?? "Group";
     return friends.find((f) => f.userId === id)?.displayName ?? "Friend";
   }, [threadId, cameraFor, friends, circles]);
+
+  // Android's Back button (and iOS edge swipe) should leave a conversation or
+  // the camera, not close Haven. Give the open screen one history entry.
+  const overlayOpen = Boolean(threadId || cameraFor);
+  const pushedEntry = useRef(false);
+  const ignorePop = useRef(false);
+  useEffect(() => {
+    if (overlayOpen && !pushedEntry.current) {
+      window.history.pushState({ havenOverlay: true }, "");
+      pushedEntry.current = true;
+    } else if (!overlayOpen && pushedEntry.current) {
+      // Closed with the in-app Back button: drop the entry we added.
+      pushedEntry.current = false;
+      ignorePop.current = true;
+      window.history.back();
+    }
+  }, [overlayOpen]);
+  useEffect(() => {
+    const onPop = () => {
+      if (ignorePop.current) {
+        ignorePop.current = false;
+        return;
+      }
+      if (!pushedEntry.current) return;
+      pushedEntry.current = false;
+      setCameraFor(null);
+      setThreadId(null);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
 
   async function openThread(peerId: string, clipId: string | null = null) {
     setThreadVideos(await videosForPeer(peerId));
@@ -88,6 +135,22 @@ export function HavenApp() {
       captions: payload.captions,
       ttlMode: payload.ttl,
     };
+    // Work out who receives it before saving anything, so a clip that cannot be
+    // sent never shows up as "Sent".
+    let targets: { userId: string; publicKey: string }[] = [];
+    if (circle) {
+      targets = circle.members
+        .filter((m) => m.userId !== user.id && m.publicKey && m.status === "member")
+        .map((m) => ({ userId: m.userId, publicKey: m.publicKey! }));
+      if (!targets.length) throw new Error("Waiting for people to accept this group");
+    } else if (groupId) {
+      throw new Error("This group is no longer on this phone");
+    } else if (peerId !== SELF_PEER) {
+      const friend = friends.find((f) => f.userId === peerId);
+      if (!friend?.publicKey) throw new Error("They have not opened Haven on a device yet");
+      targets = [{ userId: peerId, publicKey: friend.publicKey }];
+    }
+
     await encryptAndStoreVideo({
       id,
       peerId,
@@ -106,49 +169,47 @@ export function HavenApp() {
       senderHandle: profile.handle,
       senderName: profile.displayName,
     });
-    const expiresAt = null;
 
-    async function publishOrQueue(clip: Parameters<typeof relayPublish>[0]) {
-      const seal = { ...clip, notify: true };
-      const ready = await canSendNow(prefs.wifiOnly);
-      if (!ready.ok) {
-        await queueSeal(seal);
-        toast(ready.reason === "wifi" ? "Queued until you’re on Wi-Fi" : "Queued. We’ll send when you’re back online.");
-        return;
-      }
-      await relayPublish(seal);
-    }
-
-    if (circle) {
-      const others = circle.members.filter(
-        (m) => m.userId !== user.id && m.publicKey && m.status === "member",
-      );
-      if (!others.length) throw new Error("Waiting for people to accept this group");
+    if (targets.length) {
       const sealed = await sealClip({ blob: payload.blob, poster: payload.poster, header });
-      for (const member of others) {
-        await publishOrQueue({
-          recipientId: member.userId,
+      const ready = await canSendNow(prefs.wifiOnly);
+      let queued = 0;
+      for (const target of targets) {
+        const seal = {
+          recipientId: target.userId,
           ttlMode: payload.ttl,
-          expiresAt,
-          wrappedKey: await sealed.wrapFor(member.publicKey!),
+          expiresAt: null,
+          wrappedKey: await sealed.wrapFor(target.publicKey),
           iv: sealed.iv,
           ciphertext: sealed.ciphertext,
           poster: sealed.poster,
-        });
+          notify: true,
+        };
+        if (!ready.ok) {
+          await queueSeal(seal);
+          queued += 1;
+          continue;
+        }
+        try {
+          await relayPublish(seal);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "";
+          if (/too large|413|entity/i.test(msg)) {
+            toast("That clip is too long to send. Try a shorter one.");
+            continue;
+          }
+          // Network or server hiccup: keep it and retry automatically.
+          await queueSeal(seal);
+          queued += 1;
+        }
       }
-    } else if (peerId !== SELF_PEER && !isGroupPeer(peerId)) {
-      const friend = friends.find((f) => f.userId === peerId);
-      if (!friend?.publicKey) throw new Error("They have not opened Haven on a device yet");
-      const sealed = await sealClip({ blob: payload.blob, poster: payload.poster, header });
-      await publishOrQueue({
-        recipientId: peerId,
-        ttlMode: payload.ttl,
-        expiresAt,
-        wrappedKey: await sealed.wrapFor(friend.publicKey),
-        iv: sealed.iv,
-        ciphertext: sealed.ciphertext,
-        poster: sealed.poster,
-      });
+      if (queued) {
+        toast(
+          !ready.ok && ready.reason === "wifi"
+            ? "Queued until you’re on Wi-Fi"
+            : "Couldn’t send yet. Haven will keep trying.",
+        );
+      }
     }
     await session.refreshVideos();
     setCameraFor(null);

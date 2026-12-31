@@ -10,13 +10,16 @@ export function formatRecTime(seconds: number): string {
 }
 
 export function pickMime(kind: "video" | "audio" = "video"): string {
+  // MP4 (H.264/AAC) first: every iPhone plays it, while WebM needs recent iOS.
+  // Chrome 126+ and Safari record MP4; Firefox falls back to WebM.
   const video = [
+    "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+    "video/mp4",
     "video/webm;codecs=vp9,opus",
     "video/webm;codecs=vp8,opus",
     "video/webm",
-    "video/mp4",
   ];
-  const audio = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+  const audio = ["audio/mp4;codecs=mp4a.40.2", "audio/mp4", "audio/webm;codecs=opus", "audio/webm"];
   const candidates = kind === "audio" ? audio : video;
   if (typeof MediaRecorder === "undefined") return kind === "audio" ? "audio/webm" : "video/webm";
   return candidates.find((type) => MediaRecorder.isTypeSupported(type)) ?? candidates[candidates.length - 1]!;

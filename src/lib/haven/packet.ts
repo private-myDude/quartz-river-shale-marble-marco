@@ -9,6 +9,8 @@ export type PacketPurpose =
   | "reaction"
   | "recovery"
   | "circle-meta"
+  | "circle-join"
+  | "circle-leave"
   | "intro"
   | "intro-ack"
   | "shred";
@@ -43,6 +45,8 @@ export type PacketHeader = {
   at?: number;
   emoji?: string;
   ttlMode?: TtlMode;
+  /** On an intro-ack answering an invite link: the link's token, so the inviter can trust it. */
+  inviteToken?: string;
 };
 
 export type Unpacked = {
@@ -57,6 +61,8 @@ function isPurpose(value: unknown): value is PacketPurpose {
     value === "reaction" ||
     value === "recovery" ||
     value === "circle-meta" ||
+    value === "circle-join" ||
+    value === "circle-leave" ||
     value === "intro" ||
     value === "intro-ack" ||
     value === "shred"
@@ -110,6 +116,7 @@ export function parseHeader(raw: unknown): PacketHeader | null {
     at: typeof rec.at === "number" ? rec.at : undefined,
     emoji,
     ttlMode,
+    inviteToken: typeof rec.inviteToken === "string" ? rec.inviteToken.slice(0, 200) : undefined,
   };
 }
 

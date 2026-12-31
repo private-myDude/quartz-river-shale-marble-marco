@@ -137,7 +137,7 @@ function Login() {
         </Button>
         {mode === "in" ? (
           <p className="text-center text-xs text-mute">
-            Forgot your password? Ask the person who invited you for a reset link.
+            Forgot your password? Ask the family member who set up Haven for a reset link.
           </p>
         ) : null}
         <p className="text-center text-xs text-mute">

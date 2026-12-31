@@ -394,7 +394,7 @@ export const listInbox = createServerFn({ method: "GET" })
       select e.id
       from envelopes e
       where e.recipient_id = ${context.userId} and e.delivered_at is null
-      order by e.created_at desc
+      order by e.created_at asc
       limit 50
     `;
     return rows.map((row) => ({ id: row.id }));
@@ -445,6 +445,65 @@ export const pickupEnvelope = createServerFn({ method: "POST" })
     };
   });
 
+/**
+ * Read an envelope without removing it. The phone acks it (ackEnvelope) only
+ * after it has decrypted and saved the clip, so a failed decrypt (locked vault,
+ * key mismatch, crash mid-save) never loses the clip.
+ */
+export const fetchEnvelope = createServerFn({ method: "POST" })
+  .validator((data: unknown) => z.object({ id: z.string().min(1) }).parse(data))
+  .middleware([authMiddleware])
+  .handler(async ({ context, data }): Promise<EnvelopePayload | null> => {
+    const sql = await getSql();
+    const rows = await sql<{
+      id: string;
+      sender_id: string | null;
+      ttl_mode: string;
+      created_at: string;
+      wrapped_key: string;
+      iv: string;
+      ciphertext: string;
+      poster: string | null;
+      media_kind: string;
+    }>`
+      select id, sender_id, ttl_mode, created_at::text as created_at,
+             wrapped_key, iv, ciphertext, poster, media_kind
+      from envelopes
+      where id = ${data.id} and recipient_id = ${context.userId} and delivered_at is null
+      limit 1
+    `;
+    const row = rows[0];
+    if (!row) return null;
+    const legacy = row.media_kind !== "sealed";
+    return {
+      id: row.id,
+      ttlMode: isTtlMode(row.ttl_mode) ? row.ttl_mode : "1d",
+      createdAt: row.created_at,
+      wrappedKey: row.wrapped_key,
+      iv: row.iv,
+      ciphertext: row.ciphertext,
+      poster: row.poster,
+      senderId: legacy && row.sender_id ? row.sender_id : undefined,
+    };
+  });
+
+/** Remove (or, with retain, mark delivered) an envelope this phone has safely stored. */
+export const ackEnvelope = createServerFn({ method: "POST" })
+  .validator((data: unknown) =>
+    z.object({ id: z.string().min(1), retain: z.boolean().optional() }).parse(data),
+  )
+  .middleware([authMiddleware])
+  .handler(async ({ context, data }) => {
+    const sql = await getSql();
+    if (data.retain) {
+      await sql`update envelopes set delivered_at = now()
+        where id = ${data.id} and recipient_id = ${context.userId}`;
+    } else {
+      await sql`delete from envelopes where id = ${data.id} and recipient_id = ${context.userId}`;
+    }
+    return { ok: true as const };
+  });
+
 export const shredEnvelope = createServerFn({ method: "POST" })
   .validator((data: unknown) => z.object({ id: z.string().min(1) }).parse(data))
   .middleware([authMiddleware])
@@ -463,10 +522,12 @@ export const shredMyEnvelopes = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .handler(async ({ context, data }) => {
     const sql = await getSql();
+    // Only copies this phone already has (kept by "Keep until lifetime ends").
+    // Clips not yet downloaded must stay, or they'd never arrive.
     const before = await sql<{ n: number }>`
       select count(*)::int as n from envelopes
-      where recipient_id = ${context.userId}`;
-    await sql`delete from envelopes where recipient_id = ${context.userId}`;
+      where recipient_id = ${context.userId} and delivered_at is not null`;
+    await sql`delete from envelopes where recipient_id = ${context.userId} and delivered_at is not null`;
     let extra = 0;
     const ids = data.ids ?? [];
     if (ids.length) {
@@ -530,7 +591,7 @@ export const peekInvite = createServerFn({ method: "POST" })
       select p.user_id, p.public_key
       from invites i
       join profiles p on p.user_id = i.inviter_id
-      where i.token = ${data.token}
+      where i.token = ${data.token} and i.created_at > now() - interval '14 days'
       limit 1`;
     if (!rows[0]) return null;
     return { userId: rows[0].user_id, publicKey: rows[0].public_key };
@@ -542,7 +603,8 @@ export const acceptInviteLink = createServerFn({ method: "POST" })
   .handler(async ({ context, data }) => {
     const sql = await getSql();
     const inv = await sql<{ inviter_id: string }>`
-      select inviter_id from invites where token = ${data.token} limit 1`;
+      select inviter_id from invites
+      where token = ${data.token} and created_at > now() - interval '14 days' limit 1`;
     if (!inv[0]) throw new Error("Invite expired");
     if (inv[0].inviter_id === context.userId) return { userId: inv[0].inviter_id, publicKey: null as string | null };
     const prof = await sql<{ public_key: string | null }>`

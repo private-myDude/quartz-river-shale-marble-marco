@@ -37,22 +37,45 @@ export async function canSendNow(wifiOnly: boolean): Promise<{ ok: true } | { ok
   return { ok: true };
 }
 
-export async function flushOutbox(): Promise<number> {
+let flushing: Promise<number> | null = null;
+
+/** Errors the server will give every time: retrying these can never succeed. */
+function isPermanent(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /too large|invalid lifetime|payload too large|413/i.test(msg);
+}
+
+/** Sends queued clips. One run at a time; each sent row is removed on its own. */
+export function flushOutbox(): Promise<number> {
+  if (!flushing) {
+    flushing = flushOnce().finally(() => {
+      flushing = null;
+    });
+  }
+  return flushing;
+}
+
+async function flushOnce(): Promise<number> {
   const ready = await canSendNow(readPrefs().wifiOnly);
   if (!ready.ok) return 0;
   const rows = await readOutbox();
   if (!rows.length) return 0;
-  const left: QueuedSeal[] = [];
   let sent = 0;
   for (const row of rows) {
+    let done = false;
     try {
       const { queuedAt: _q, localId: _id, ...seal } = row;
       await relayPublish(seal);
       sent += 1;
-    } catch {
-      left.push(row);
+      done = true;
+    } catch (err) {
+      done = isPermanent(err);
+    }
+    if (done) {
+      // Re-read so clips queued while this run was sending are kept.
+      const current = await readOutbox();
+      await replaceOutbox(current.filter((r) => r.localId !== row.localId));
     }
   }
-  await replaceOutbox(left);
   return sent;
 }

@@ -24,7 +24,7 @@ export async function assertMayCreateAccount(
   if (allowedEmails().includes(email.trim().toLowerCase())) return;
   const token = headers?.get(INVITE_HEADER)?.trim();
   if (token) {
-    const rows = await sql`select 1 from invites where token = ${token} limit 1`;
+    const rows = await sql`select 1 from invites where token = ${token} and created_at > now() - interval '14 days' limit 1`;
     if (rows.length) return;
   }
   throw new APIError("FORBIDDEN", {

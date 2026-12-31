@@ -123,7 +123,7 @@ export function LockScreen({
     }
   }
 
-  async function useBackup() {
+  async function submitBackupCode() {
     setBusy(true);
     setError(null);
     try {
@@ -161,7 +161,7 @@ export function LockScreen({
               placeholder="XXXX-XXXX"
               className="font-mono"
             />
-            <Button className="w-full" disabled={busy || backup.trim().length < 8} onClick={() => void useBackup()}>
+            <Button className="w-full" disabled={busy || backup.trim().length < 8} onClick={() => void submitBackupCode()}>
               Unlock with backup code
             </Button>
             <Button variant="ghost" onClick={() => setStep("totp")}>

@@ -21,12 +21,8 @@ import {
   upsertContact,
   type VaultContact,
 } from "@/lib/haven/contacts";
-import {
-  removeCircle,
-  removeFriend,
-  saveCircle,
-  upsertFriend,
-} from "@/lib/haven/graph-local";
+import { joinCircle, leaveCircle } from "@/lib/haven/circles";
+import { rememberIssuedInvite, removeFriend, upsertFriend } from "@/lib/haven/graph-local";
 import { getSessionKeys } from "@/lib/haven/lock";
 import { amIOwner, createPasswordResetLink } from "@/lib/haven/password-reset";
 import { looksLikePhone, normalizePhone } from "@/lib/haven/phone";
@@ -37,7 +33,11 @@ import { CircleSheet } from "./circle-sheet";
 
 function claimFragment(name: string, handle: string): string {
   try {
-    return btoa(JSON.stringify({ n: name, h: handle }));
+    // UTF-8 first: plain btoa throws on emoji and non-Latin names.
+    const bytes = new TextEncoder().encode(JSON.stringify({ n: name, h: handle }));
+    let bin = "";
+    for (const b of bytes) bin += String.fromCharCode(b);
+    return btoa(bin);
   } catch {
     return "";
   }
@@ -84,11 +84,33 @@ export function PeopleScreen({
   const canPick = contactsPickerAvailable();
   const pendingGroups = circles.filter((c) => c.pending);
   const joinedGroups = circles.filter((c) => !c.pending);
+  const [groupBusy, setGroupBusy] = useState<string | null>(null);
+
+  /** Join or decline a group invite: tells the owner and members, then updates this phone. */
+  async function answerGroup(circle: Circle, join: boolean) {
+    setGroupBusy(circle.id);
+    const self = { userId: myId, handle: me.handle, displayName: me.displayName };
+    try {
+      if (join) {
+        await joinCircle(circle, self);
+        toast(`You joined ${circle.name}`);
+      } else {
+        await leaveCircle(circle, self);
+        toast("Invite declined");
+      }
+      onChanged();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "Could not update the group");
+    } finally {
+      setGroupBusy(null);
+    }
+  }
 
   async function shareInvite(label?: string) {
     setBusy(true);
     try {
       const { token } = await createInviteLink();
+      await rememberIssuedInvite(token);
       const frag = claimFragment(me.displayName, me.handle);
       const url = `${window.location.origin}/invite/${token}${frag ? `#${frag}` : ""}`;
       const text = label ? `${label}, join me on Haven.` : "Private video, just us.";
@@ -315,7 +337,7 @@ export function PeopleScreen({
   }, [contacts, matches]);
 
   return (
-    <div className="flex flex-col gap-6 px-5 pb-28 pt-6">
+    <div className="flex flex-col gap-6 px-5 pb-[calc(8rem+env(safe-area-inset-bottom))] pt-6">
       <header>
         <h1 className="text-2xl font-medium tracking-tight">People</h1>
         <p className="mt-1 text-sm text-mute">Add family by handle or phone. Groups hold up to 50. Names stay on this phone.</p>
@@ -552,19 +574,17 @@ export function PeopleScreen({
                 <div className="flex gap-2">
                   <Button
                     size="sm"
-                    onClick={() =>
-                      void saveCircle({
-                        ...c,
-                        pending: false,
-                        members: c.members.map((m) =>
-                          m.userId === myId ? { ...m, status: "member" } : m,
-                        ),
-                      }).then(onChanged)
-                    }
+                    disabled={groupBusy === c.id}
+                    onClick={() => void answerGroup(c, true)}
                   >
                     Join
                   </Button>
-                  <Button size="sm" variant="ghost" onClick={() => void removeCircle(c.id).then(onChanged)}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={groupBusy === c.id}
+                    onClick={() => void answerGroup(c, false)}
+                  >
                     Decline
                   </Button>
                 </div>

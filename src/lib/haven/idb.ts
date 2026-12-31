@@ -1,9 +1,24 @@
-const DB_NAME = "haven-vault";
 const DB_VERSION = 1;
+
+/**
+ * Each account gets its own vault on a device, so two family members sharing
+ * an iPad never open each other's keys, friends or clips. Set before any
+ * vault read (useHavenSession does this as soon as the account is known).
+ */
+let owner: string | null = null;
+
+export function setVaultOwner(userId: string | null): void {
+  owner = userId;
+}
+
+function dbName(): string {
+  if (!owner) throw new Error("Vault is not ready yet");
+  return `haven-vault-${owner}`;
+}
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    const req = indexedDB.open(dbName(), DB_VERSION);
     req.onerror = () => reject(req.error);
     req.onsuccess = () => resolve(req.result);
     req.onupgradeneeded = () => {
@@ -90,7 +105,7 @@ export async function listVideos<T>(): Promise<T[]> {
 
 export async function wipeVault(): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const req = indexedDB.deleteDatabase(DB_NAME);
+    const req = indexedDB.deleteDatabase(dbName());
     req.onsuccess = () => resolve();
     req.onerror = () => reject(req.error);
     req.onblocked = () => resolve();

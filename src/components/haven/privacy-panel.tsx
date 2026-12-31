@@ -1,7 +1,8 @@
 import { useEffect } from "react";
 import { toast } from "sonner";
 import { updateProfile } from "@/lib/haven/api";
-import { disablePush, enablePush, syncWorkerPrefs } from "@/lib/haven/notify";
+import { loadFriends } from "@/lib/haven/graph-local";
+import { disablePush, enablePush, syncWorkerNames, syncWorkerPrefs } from "@/lib/haven/notify";
 import { setPrefs, usePrefs } from "@/lib/haven/prefs";
 import type { Profile } from "@/lib/haven/types";
 import { PrefSelect } from "./pref-select";
@@ -126,6 +127,10 @@ export function PrivacyPanel({
                 return;
               }
               void enablePush().then((status) => {
+                // Don't leave the switch on when alerts can't actually arrive.
+                if (status === "needs-home-screen" || status === "blocked" || status === "unsupported") {
+                  setPrefs({ notifications: false });
+                }
                 if (status === "needs-home-screen") {
                   toast("On iPhone, add Haven to your Home Screen first, then turn this on there.");
                 } else if (status === "blocked") {
@@ -145,7 +150,15 @@ export function PrivacyPanel({
                 Alerts say “Grandma sent you a clip”. The name comes from this phone, and shows on your lock screen.
               </span>
             </span>
-            <Toggle on={prefs.showSender} onClick={() => setPrefs({ showSender: !prefs.showSender })} />
+            <Toggle
+              on={prefs.showSender}
+              onClick={() => {
+                const next = !prefs.showSender;
+                setPrefs({ showSender: next });
+                // Turning names back on: hand the names to the alert worker again.
+                if (next) void loadFriends().then((f) => syncWorkerNames(f)).catch(() => undefined);
+              }}
+            />
           </label>
         ) : null}
         <label className="flex items-center justify-between gap-4 px-4 py-4">

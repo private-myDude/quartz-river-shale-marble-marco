@@ -49,7 +49,8 @@ export async function shredPeerCopies(clips: StoredVideo[], myId: string): Promi
         recipientId: otherId,
         recipientPublicKey: pub,
         header: { v: 1, purpose: "shred", clipId: clip.id, senderId: myId },
-        ttlMode: "1d",
+        // Must outlive the clip it deletes, or an offline phone keeps the clip.
+        ttlMode: "6m",
       });
     } catch {
       /* best-effort dual delete */

@@ -18,7 +18,9 @@ function claimFromHash(): { n?: string; h?: string } {
   const raw = window.location.hash.replace(/^#/, "");
   if (!raw) return {};
   try {
-    return JSON.parse(atob(raw)) as { n?: string; h?: string };
+    const bin = atob(decodeURIComponent(raw));
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(bytes)) as { n?: string; h?: string };
   } catch {
     return {};
   }
@@ -62,6 +64,10 @@ function InvitePage() {
 
   async function accept() {
     if (!info) return;
+    if (info.userId === user?.id) {
+      toast("That’s your own invite link. Send it to someone in your family.");
+      return;
+    }
     setBusy(true);
     try {
       const accepted = await acceptInviteLink({ data: { token } });
@@ -70,6 +76,7 @@ function InvitePage() {
         publicKey: accepted.publicKey ?? info.publicKey,
         handle: claim.h || "friend",
         displayName: claim.n || claim.h || "Friend",
+        token,
       };
       sessionStorage.setItem(PENDING_INVITE_KEY, JSON.stringify(payload));
       toast(`You’re connected with ${payload.displayName}`);
@@ -89,7 +96,7 @@ function InvitePage() {
       <HavenMark subtitle="Private video for the people you love." />
       <div className="glass mt-10 w-full max-w-sm rounded-3xl p-6 text-center">
         {missing ? (
-          <p className="text-sm text-mist">This invite is gone or already used.</p>
+          <p className="text-sm text-mist">This invite has expired. Ask them to send you a new link — invite links last 14 days.</p>
         ) : info ? (
           <>
             <p className="text-lg font-medium">{title}</p>

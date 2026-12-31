@@ -19,12 +19,12 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { blockLocal, removeCircle } from "@/lib/haven/graph-local";
+import { leaveCircle } from "@/lib/haven/circles";
+import { blockLocal } from "@/lib/haven/graph-local";
 import { getSessionKeys } from "@/lib/haven/lock";
 import { SPEED_OPTIONS, setPrefs, speedLabel, usePrefs, type PlaybackRate } from "@/lib/haven/prefs";
 import { relayPublish } from "@/lib/haven/relay";
 import { safetyNumber } from "@/lib/haven/safety";
-import { sendSealedHeader } from "@/lib/haven/signal";
 import {
   addReaction,
   decryptPoster,
@@ -110,6 +110,7 @@ export function ThreadView({
   const [src, setSrc] = useState<string | null>(null);
   const [gone, setGone] = useState(false);
   const mediaRef = useRef<HTMLVideoElement>(null);
+  const blobRef = useRef<Blob | null>(null);
   const [playing, setPlaying] = useState(true);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -134,9 +135,16 @@ export function ThreadView({
   const reactions = current?.reactions ?? (current?.hearts ? { "❤️": current.hearts } : {});
   const reactionEntries = Object.entries(reactions).filter(([, n]) => n > 0);
 
+  // When the clip list changes (a new arrival, a deletion), stay on the clip
+  // being watched instead of jumping.
+  const currentIdRef = useRef<string | null>(null);
+  currentIdRef.current = current?.id ?? null;
   useEffect(() => {
-    setIndex(initialIndex(clips, initialClipId));
-  }, [clips.length]);
+    const at = currentIdRef.current ? clips.findIndex((c) => c.id === currentIdRef.current) : -1;
+    if (at >= 0) setIndex(at);
+    else setIndex(initialIndex(clips, initialClipId));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- re-run only when the list changes
+  }, [clips]);
 
   useEffect(() => {
     setMuted(prefs.startMuted);
@@ -154,13 +162,24 @@ export function ThreadView({
       setSrc(null);
       return;
     }
-    void decryptVideo(current.id).then((blob) => {
-      if (cancelled) return;
-      url = URL.createObjectURL(blob);
-      setSrc(url);
-      setGone(false);
-      setCurrentTime(0);
-    });
+    setDuration((current.durationMs ?? 0) / 1000);
+    blobRef.current = null;
+    void decryptVideo(current.id)
+      .then((blob) => {
+        if (cancelled) return;
+        blobRef.current = blob;
+        url = URL.createObjectURL(blob);
+        setSrc(url);
+        setGone(false);
+        setCurrentTime(0);
+      })
+      .catch(() => {
+        // Expired, deleted for everyone, or unreadable: say so instead of a blank screen.
+        if (!cancelled) {
+          setSrc(null);
+          setGone(true);
+        }
+      });
     return () => {
       cancelled = true;
       if (url) URL.revokeObjectURL(url);
@@ -249,6 +268,11 @@ export function ThreadView({
     extra?: { emoji?: string },
   ) {
     const targets: { id: string; pub: string }[] = [];
+    const isGroupClip = Boolean(circle || clip.groupId);
+    const mine = clip.outgoing || clip.senderId === myId;
+    // In a group only the clip's sender may delete it for everyone; a viewer
+    // never shreds other members' copies.
+    if (isGroupClip && kind === "shred" && !mine) return;
     if (circle) {
       for (const member of circle.members) {
         if (member.userId === myId || !member.publicKey) continue;
@@ -290,7 +314,11 @@ export function ThreadView({
     if (!current || current.outgoing) return;
     const remaining = await markViewed(current.id);
     if (prefs.sendReceipts) void sendControl("receipt", current);
-    if (current.ttlMode === "view") void sendControl("shred", current);
+    // View-once 1:1: also tell the sender to drop their copy. In a group the
+    // viewer only deletes their own copy (markViewed above) and sends the
+    // receipt; everyone else keeps theirs until they watch it.
+    const groupClip = Boolean(circle || current.groupId);
+    if (current.ttlMode === "view" && !groupClip) void sendControl("shred", current);
     if (!remaining) {
       setGone(true);
       setSrc(null);
@@ -300,19 +328,35 @@ export function ThreadView({
 
   async function burn(everyone: boolean) {
     if (!current) return;
-    if (everyone) await sendControl("shred", current);
-    await destroyVideo(current.id);
+    if (everyone) {
+      try {
+        await sendControl("shred", current);
+      } catch {
+        toast("Couldn’t reach them — deleted on this phone only. Try again later for theirs.");
+      }
+    }
+    try {
+      await destroyVideo(current.id);
+    } catch {
+      toast("Could not delete this clip");
+      return;
+    } finally {
+      setBurnOpen(false);
+    }
     setGone(true);
     setSrc(null);
-    setBurnOpen(false);
     onChanged();
   }
 
   async function react(emoji: string) {
     if (!current || current.outgoing) return;
-    await addReaction(current.id, emoji);
-    void sendControl("reaction", current, { emoji });
     setReactOpen(false);
+    try {
+      await addReaction(current.id, emoji);
+      void sendControl("reaction", current, { emoji }).catch(() => undefined);
+    } catch {
+      toast("Could not add that reaction");
+    }
     onChanged();
   }
 
@@ -375,41 +419,87 @@ export function ThreadView({
     }
   }
 
-  async function shareClip() {
+  /** File for Save/Share, named for what was actually recorded (iPhone records MP4). */
+  function clipFile(): File | null {
+    const blob = blobRef.current;
+    if (!current || !blob) return null;
+    const type = blob.type || current.mimeType || "";
+    const ext = /mp4|m4a|aac/i.test(type) ? (current.kind === "audio" ? "m4a" : "mp4") : "webm";
+    return new File([blob], `haven-${current.kind === "audio" ? "voice" : "clip"}.${ext}`, { type });
+  }
+
+  // Both run straight from the tap with the clip already decrypted for
+  // playback: iPhone refuses the share sheet after an await.
+  function shareClip() {
     if (!current || !canSave) return;
-    try {
-      const blob = await decryptVideo(current.id);
-      const file = new File([blob], current.kind === "audio" ? "haven.webm" : "haven.webm", {
-        type: blob.type,
+    const file = clipFile();
+    if (!file) {
+      toast("Still opening this clip — try again in a moment.");
+      return;
+    }
+    const nav = navigator as Navigator & { share?: (data: ShareData) => Promise<void> };
+    if (nav.share && navigator.canShare?.({ files: [file] })) {
+      nav.share({ files: [file], title: "Haven clip" }).catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : "";
+        if (!/abort|cancel/i.test(msg)) toast("Could not share");
       });
-      const nav = navigator as Navigator & { share?: (data: ShareData) => Promise<void> };
-      if (nav.share && navigator.canShare?.({ files: [file] })) {
-        await nav.share({ files: [file], title: "Haven clip" });
-      } else {
-        toast("Sharing is blocked for this clip");
-      }
-    } catch (err) {
-      toast(err instanceof Error ? err.message : "Could not share");
+    } else {
+      toast("This browser can’t share files. Use Save instead.");
     }
   }
 
-  async function downloadClip() {
+  function downloadClip() {
     if (!current || !canSave) return;
-    const blob = await decryptVideo(current.id);
-    const url = URL.createObjectURL(blob);
+    const file = clipFile();
+    if (!file) {
+      toast("Still opening this clip — try again in a moment.");
+      return;
+    }
+    // On iPhone a download link does nothing useful; the share sheet has "Save Video".
+    if (/iPhone|iPad|iPod/.test(navigator.userAgent) && "share" in navigator && navigator.canShare?.({ files: [file] })) {
+      shareClip();
+      return;
+    }
+    const url = URL.createObjectURL(file);
     const a = document.createElement("a");
     a.href = url;
-    a.download = current.kind === "audio" ? "haven-voice.webm" : "haven-clip.webm";
+    a.download = file.name;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  /** Length in seconds. Android WebM recordings report Infinity, so fall back to the recorded length. */
+  function lengthOf(el: HTMLVideoElement | null): number {
+    const d = el?.duration;
+    if (d && Number.isFinite(d)) return d;
+    return (current?.durationMs ?? 0) / 1000;
+  }
+
+  function startPlayback(el: HTMLVideoElement) {
+    el.play().then(
+      () => setPlaying(true),
+      () => {
+        // iPhone blocks playback with sound until the user taps. Start muted
+        // ("tap the speaker for sound") rather than sitting frozen.
+        if (!el.muted) {
+          el.muted = true;
+          setMuted(true);
+          el.play().then(
+            () => setPlaying(true),
+            () => setPlaying(false),
+          );
+        } else {
+          setPlaying(false);
+        }
+      },
+    );
   }
 
   function togglePlay() {
     const el = mediaRef.current;
     if (!el) return;
     if (el.paused) {
-      void el.play();
-      setPlaying(true);
+      startPlayback(el);
     } else {
       el.pause();
       setPlaying(false);
@@ -419,7 +509,7 @@ export function ThreadView({
   function skip(dir: -1 | 1) {
     const el = mediaRef.current;
     if (!el) return;
-    const next = Math.max(0, Math.min(el.duration || 0, el.currentTime + dir * prefs.skipSeconds));
+    const next = Math.max(0, Math.min(lengthOf(el), el.currentTime + dir * prefs.skipSeconds));
     el.currentTime = next;
     setCurrentTime(next);
     setSkipFlash(`${dir > 0 ? "+" : "−"}${prefs.skipSeconds}s`);
@@ -437,6 +527,11 @@ export function ThreadView({
       skip(x < rect.left + rect.width / 2 ? -1 : 1);
       return;
     }
+    // Starting playback must happen inside the tap itself or iPhone refuses it.
+    if (mediaRef.current?.paused) {
+      togglePlay();
+      return;
+    }
     window.setTimeout(() => {
       const latest = lastTap.current;
       if (!latest || latest.at !== now) return;
@@ -446,8 +541,10 @@ export function ThreadView({
 
   function seekTo(ratio: number) {
     const el = mediaRef.current;
-    if (!el || !el.duration) return;
-    const next = Math.max(0, Math.min(el.duration, ratio * el.duration));
+    const len = lengthOf(el);
+    if (!el || !len) return;
+    // Stay just short of the end so a drag never counts as "finished watching".
+    const next = Math.max(0, Math.min(len - 0.05, ratio * len));
     el.currentTime = next;
     setCurrentTime(next);
   }
@@ -464,7 +561,6 @@ export function ThreadView({
           src={src}
           className={cn("absolute inset-0 size-full object-cover", isAudio && "opacity-0")}
           playsInline
-          autoPlay
           muted={muted}
           controls={false}
           disablePictureInPicture
@@ -478,9 +574,11 @@ export function ThreadView({
           onPause={() => setPlaying(false)}
           onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
           onLoadedMetadata={(e) => {
-            setDuration(e.currentTarget.duration || 0);
-            e.currentTarget.playbackRate = prefs.playbackRate;
-            e.currentTarget.muted = muted;
+            const el = e.currentTarget;
+            setDuration(lengthOf(el));
+            el.playbackRate = prefs.playbackRate;
+            el.muted = muted;
+            startPlayback(el);
           }}
         />
       ) : (
@@ -648,10 +746,10 @@ export function ThreadView({
           <div className="flex items-center gap-2">
             {canSave ? (
               <>
-                <Button variant="glass" size="icon" onClick={() => void shareClip()} aria-label="Share">
+                <Button variant="glass" size="icon" onClick={shareClip} aria-label="Share">
                   <Share2 className="size-5" />
                 </Button>
-                <Button variant="glass" size="icon" onClick={() => void downloadClip()} aria-label="Save">
+                <Button variant="glass" size="icon" onClick={downloadClip} aria-label="Save">
                   <Download className="size-5" />
                 </Button>
               </>
@@ -777,28 +875,14 @@ export function ThreadView({
                 variant="glass"
                 onClick={() => {
                   void (async () => {
-                    if (circle.createdBy === myId) {
-                      for (const member of circle.members) {
-                        if (member.userId === myId || !member.publicKey) continue;
-                        try {
-                          await sendSealedHeader({
-                            recipientId: member.userId,
-                            recipientPublicKey: member.publicKey,
-                            header: {
-                              v: 1,
-                              purpose: "circle-meta",
-                              groupId: circle.id,
-                              circleName: circle.name,
-                              createdBy: myId,
-                              disbanded: true,
-                            },
-                          });
-                        } catch {
-                          /* best-effort */
-                        }
-                      }
-                    }
-                    await removeCircle(circle.id);
+                    // Owner: disband for everyone. Member: tell everyone, so
+                    // they stop sending here. Either way it is then forgotten
+                    // on this phone.
+                    await leaveCircle(circle, {
+                      userId: myId,
+                      handle: me.handle,
+                      displayName: me.displayName,
+                    });
                     toast(circle.createdBy === myId ? "Group deleted" : "You left the group");
                     setMenuOpen(false);
                     onBack();

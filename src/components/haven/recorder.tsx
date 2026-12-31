@@ -53,6 +53,7 @@ export function Recorder({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const startedAtRef = useRef(0);
+  const recordedMsRef = useRef(0);
   const captionsRef = useRef("");
   const stopCaptionsRef = useRef<(() => void) | null>(null);
   const [facing, setFacing] = useState<"user" | "environment">("user");
@@ -71,6 +72,7 @@ export function Recorder({
 
   useEffect(() => {
     let cancelled = false;
+    setLive(false);
     (async () => {
       try {
         const stream = kind === "audio" ? await openMic() : await openCamera(facing);
@@ -104,6 +106,19 @@ export function Recorder({
       if (previewUrl) URL.revokeObjectURL(previewUrl);
     };
   }, [previewUrl]);
+
+  // Leaving the camera mid-recording: stop the recorder and live captions too.
+  useEffect(() => {
+    return () => {
+      stopCaptionsRef.current?.();
+      stopCaptionsRef.current = null;
+      const rec = recorderRef.current;
+      if (rec && rec.state !== "inactive") {
+        rec.onstop = null;
+        rec.stop();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!recording) return;
@@ -154,10 +169,20 @@ export function Recorder({
     if (!stream) return;
     chunksRef.current = [];
     const mime = pickMime(kind === "audio" ? "audio" : "video");
-    const rec = new MediaRecorder(stream, {
-      mimeType: mime,
-      ...(kind === "video" ? { videoBitsPerSecond: 650_000 } : { audioBitsPerSecond: 48_000 }),
-    });
+    let rec: MediaRecorder;
+    try {
+      rec = new MediaRecorder(stream, {
+        mimeType: mime,
+        ...(kind === "video" ? { videoBitsPerSecond: 650_000 } : { audioBitsPerSecond: 48_000 }),
+      });
+    } catch {
+      try {
+        rec = new MediaRecorder(stream);
+      } catch {
+        setError("This phone can’t record here. You can still choose a clip.");
+        return;
+      }
+    }
     rec.ondataavailable = (ev) => {
       if (ev.data.size) chunksRef.current.push(ev.data);
     };
@@ -183,6 +208,7 @@ export function Recorder({
   }
 
   function stop() {
+    recordedMsRef.current = startedAtRef.current ? Date.now() - startedAtRef.current : 0;
     stopCaptionsRef.current?.();
     stopCaptionsRef.current = null;
     if (recorderRef.current && recorderRef.current.state !== "inactive") {
@@ -197,7 +223,7 @@ export function Recorder({
     try {
       let poster: Blob | null = null;
       if (kind === "video" && playbackRef.current) poster = await capturePoster(playbackRef.current);
-      const elapsed = startedAtRef.current ? Date.now() - startedAtRef.current : seconds * 1000;
+      const elapsed = recordedMsRef.current || seconds * 1000;
       const fromEl = playbackRef.current?.duration;
       const fromBlob = await durationOf(preview);
       const durationMs =
@@ -291,6 +317,7 @@ export function Recorder({
       <div className="relative z-10 mx-auto mt-4 flex rounded-full glass p-1">
         <button
           type="button"
+          disabled={recording || sending}
           onClick={() => {
             setKind("video");
             setPreview(null);
@@ -306,6 +333,7 @@ export function Recorder({
         </button>
         <button
           type="button"
+          disabled={recording || sending}
           onClick={() => {
             setKind("audio");
             setPreview(null);
@@ -370,6 +398,7 @@ export function Recorder({
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
+                  e.target.value = "";
                   if (file) onFile(file);
                 }}
               />
@@ -396,6 +425,7 @@ export function Recorder({
               <Button
                 variant="glass"
                 size="icon"
+                disabled={recording}
                 onClick={() => setFacing((f) => (f === "user" ? "environment" : "user"))}
                 aria-label="Flip camera"
               >

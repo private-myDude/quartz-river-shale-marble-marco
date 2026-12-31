@@ -172,7 +172,7 @@ export function RecoveryPanel({
         <div>
           <p className="text-sm font-medium">Email recovery</p>
           <p className="mt-1 text-xs text-mute">
-            We store only a sealed blob. The code is for you — production emails it; this preview shows it once.
+            We store only a sealed backup. Haven shows the code once, right here — write it down. Haven doesn’t email it.
           </p>
           <Input
             className="mt-2"
@@ -293,7 +293,7 @@ export function RecoveryPanel({
         <div>
           <p className="text-sm font-medium">Emergency contact</p>
           <p className="mt-1 text-xs text-mute">
-            They hold a sealed packet that can restore your vault. Haven cannot open it.
+            Makes a second recovery code for you to give them. Haven keeps the sealed backup and cannot open it.
           </p>
           <select
             className="mt-2 h-11 w-full rounded-lg bg-glass px-3 text-sm"

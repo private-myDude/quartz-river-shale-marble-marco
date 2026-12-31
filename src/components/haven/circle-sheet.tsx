@@ -3,9 +3,9 @@ import { X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { broadcastCircleMeta } from "@/lib/haven/circles";
 import { saveCircle } from "@/lib/haven/graph-local";
 import { getSessionKeys } from "@/lib/haven/lock";
-import { sendSealedHeader } from "@/lib/haven/signal";
 import { MAX_CIRCLE, type CircleMember, type Friend, type Profile } from "@/lib/haven/types";
 import { cn } from "@/lib/utils";
 
@@ -81,36 +81,15 @@ export function CircleSheet({
           ];
         }),
       ];
-      await saveCircle({ id, name: label, createdBy: myId, members, pending: false });
-      for (const member of members) {
-        if (member.userId === myId || !member.publicKey) continue;
-        try {
-          await sendSealedHeader({
-            recipientId: member.userId,
-            recipientPublicKey: member.publicKey,
-            header: {
-              v: 1,
-              purpose: "circle-meta",
-              groupId: id,
-              circleName: label,
-              createdBy: myId,
-              senderId: myId,
-              senderHandle: me.handle,
-              senderName: me.displayName,
-              members: members.map((m) => ({
-                userId: m.userId,
-                handle: m.handle,
-                displayName: m.displayName,
-                publicKey: m.publicKey ?? undefined,
-                role: m.role,
-                status: m.status,
-              })),
-            },
-          });
-        } catch {
-          /* name packet is best-effort */
-        }
-      }
+      const circle = { id, name: label, createdBy: myId, members, pending: false };
+      await saveCircle(circle);
+      // Members start as "invited"; each one's Join packet flips them to
+      // "member" here, and this phone then re-broadcasts the list to everyone.
+      await broadcastCircleMeta(circle, {
+        userId: myId,
+        handle: me.handle,
+        displayName: me.displayName,
+      });
       toast("Invites sent. They join after they accept.");
       setName("");
       setPicked([]);

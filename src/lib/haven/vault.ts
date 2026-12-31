@@ -7,14 +7,8 @@ import {
   unwrapVideoKey,
   wrapVideoKeyForRecipient,
 } from "./crypto";
-import { rememberCircleName } from "./circles-local";
-import {
-  isBlocked,
-  removeCircle,
-  saveCircle,
-  toCircleMembers,
-  upsertFriend,
-} from "./graph-local";
+import { applyCircleJoin, applyCircleLeave, applyCircleMeta } from "./circles";
+import { isBlocked, isIssuedInvite, isForgottenCircle, loadCircles, upsertFriend } from "./graph-local";
 import { deleteVideo, getVideo, listVideos, putVideo } from "./idb";
 import { getSessionKeys } from "./lock";
 import { packPacket, unpackPacket, type PacketHeader } from "./packet";
@@ -209,12 +203,14 @@ function startLifetime(row: StoredRow, at: number): void {
 export async function markViewed(id: string): Promise<StoredVideo | null> {
   const row = await getVideo<StoredRow>(id);
   if (!row) return null;
-  row.viewedAt = Date.now();
+  // The lifetime runs from the FIRST watch; rewatching must not restart it.
+  const firstWatch = !row.viewedAt;
+  row.viewedAt = row.viewedAt || Date.now();
   if (row.ttlMode === "view") {
     await deleteVideo(id);
     return null;
   }
-  startLifetime(row, row.viewedAt);
+  if (firstWatch) startLifetime(row, row.viewedAt);
   await putVideo(row);
   return normalize(row);
 }
@@ -371,6 +367,7 @@ export async function prepareOutgoingEnvelope(opts: {
 export async function markTheyViewed(clipId: string, at = Date.now()): Promise<void> {
   const row = await getVideo<StoredRow>(clipId);
   if (!row) return;
+  if (row.theyViewedAt) return; // a rewatch must not restart the sender's timer
   row.theyViewedAt = at;
   if (row.ttlMode === "view") {
     await deleteVideo(clipId);
@@ -446,7 +443,13 @@ export async function ingestIncomingEnvelope(opts: {
     return null;
   }
   if (purpose === "shred") {
-    if (header?.clipId) await destroyVideo(header.clipId);
+    if (header?.clipId) {
+      // Only the clip's sender, or the other person in a 1:1 chat, may delete it.
+      const row = await getVideo<StoredRow>(header.clipId);
+      if (row && senderId && (row.senderId === senderId || (!row.groupId && row.peerId === senderId))) {
+        await destroyVideo(header.clipId);
+      }
+    }
     return null;
   }
   if (purpose === "intro" || purpose === "intro-ack") {
@@ -456,27 +459,28 @@ export async function ingestIncomingEnvelope(opts: {
         handle: header?.senderHandle || "friend",
         displayName: header?.senderName || header?.senderHandle || "Friend",
         publicKey: header?.senderPublicKey ?? null,
-        status: purpose === "intro-ack" ? "accepted" : "pending-in",
+        // An ack only counts if it answers our request (we hold them as
+        // pending-out, which upsertFriend merges to accepted) or an invite
+        // link this phone issued. Otherwise it is just a request to approve.
+        status:
+          purpose === "intro-ack" && (await isIssuedInvite(header?.inviteToken))
+            ? "accepted"
+            : "pending-in",
         friendshipId: crypto.randomUUID(),
       });
     }
     return null;
   }
   if (purpose === "circle-meta") {
-    if (header?.disbanded && header.groupId) {
-      await removeCircle(header.groupId);
-      return null;
-    }
-    if (header?.groupId && header.circleName) {
-      await rememberCircleName(header.groupId, header.circleName);
-      await saveCircle({
-        id: header.groupId,
-        name: header.circleName,
-        createdBy: header.createdBy || senderId || "",
-        members: toCircleMembers(header.members ?? []),
-        pending: (header.createdBy || senderId) !== opts.recipientId,
-      });
-    }
+    if (header) await applyCircleMeta(header, senderId, opts.recipientId);
+    return null;
+  }
+  if (purpose === "circle-join") {
+    if (header) await applyCircleJoin(header, senderId, opts.recipientId);
+    return null;
+  }
+  if (purpose === "circle-leave") {
+    if (header) await applyCircleLeave(header, senderId, opts.recipientId);
     return null;
   }
   if (purpose === "recovery") return null;
@@ -499,6 +503,11 @@ export async function ingestIncomingEnvelope(opts: {
     header?.kind && isMediaKind(header.kind) ? header.kind : "video";
   const from = senderId || "unknown";
   const groupId = header?.groupId ?? null;
+  if (groupId) {
+    // A clip for a group this phone left, declined or never joined has nowhere to go.
+    if (await isForgottenCircle(groupId)) return null;
+    if (!(await loadCircles()).some((c) => c.id === groupId)) return null;
+  }
   const ttlMode = header?.ttlMode && isTtlMode(header.ttlMode) ? header.ttlMode : opts.ttlMode;
   const id = header?.clipId || opts.id;
   if (await getVideo(id)) return null;

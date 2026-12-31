@@ -47,7 +47,7 @@ export function HomeScreen({
   }
 
   return (
-    <div className="px-5 pb-28 pt-4">
+    <div className="px-5 pb-[calc(8rem+env(safe-area-inset-bottom))] pt-4">
       <header className="mb-6 flex items-end justify-between">
         <div>
           <p className="font-display text-4xl italic leading-none text-fog">Haven</p>

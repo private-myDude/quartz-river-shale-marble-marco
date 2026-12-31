@@ -27,7 +27,7 @@ export function InboxScreen({
   );
 
   return (
-    <div className="flex flex-col gap-6 px-5 pb-28 pt-6">
+    <div className="flex flex-col gap-6 px-5 pb-[calc(8rem+env(safe-area-inset-bottom))] pt-6">
       <header>
         <h1 className="text-2xl font-medium tracking-tight">Inbox</h1>
         <p className="mt-1 text-sm text-mute">New clips land here first. Tap a person to watch the thread.</p>

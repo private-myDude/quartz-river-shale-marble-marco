@@ -3,7 +3,8 @@
  * Ciphertext only. Haven cannot open envelopes. No plaintext logs.
  */
 import {
-  pickupEnvelope,
+  ackEnvelope,
+  fetchEnvelope,
   publishEnvelope,
   shredEnvelope,
   shredMyEnvelopes,
@@ -36,9 +37,15 @@ export async function relayPublish(seal: OutgoingSeal): Promise<{ id: string }> 
   return result;
 }
 
-export async function relayPickup(id: string): Promise<EnvelopePayload | null> {
+/** Download an envelope; it stays on the server until relayAck. */
+export async function relayFetch(id: string): Promise<EnvelopePayload | null> {
+  return fetchEnvelope({ data: { id } });
+}
+
+/** Tell the server this phone has safely stored the envelope. */
+export async function relayAck(id: string): Promise<void> {
   const retain = readPrefs().relayMode === "until-expiry";
-  return pickupEnvelope({ data: { id, retain } });
+  await ackEnvelope({ data: { id, retain } });
 }
 
 export async function relayShred(id: string): Promise<void> {

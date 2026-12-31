@@ -22,7 +22,8 @@ import {
   type LockConfig,
 } from "./lock";
 import { ingestIncomingEnvelope, sweepExpired, allVideos } from "./vault";
-import { relayPickup } from "./relay";
+import { relayAck, relayFetch } from "./relay";
+import { setVaultOwner } from "./idb";
 import { isPlayable, type Circle, type Friend, type Profile, type StoredVideo } from "./types";
 import { readPrefs, setPrefs } from "./prefs";
 import { writeBackupToFolder } from "./cloud";
@@ -47,6 +48,8 @@ async function ensureLocalIdentity(fallbackName: string): Promise<LocalIdentity>
   return ident;
 }
 
+let currentVaultOwner: string | null = null;
+
 export function useHavenSession() {
   const { user, isPending } = useCurrentUserState();
   const qc = useQueryClient();
@@ -58,6 +61,15 @@ export function useHavenSession() {
   const [friends, setFriends] = useState<Friend[]>([]);
   const [circles, setCircles] = useState<Circle[]>([]);
   const [identity, setIdentity] = useState<LocalIdentity>({ handle: "", displayName: "" });
+
+  // Point on-device storage at this account's own vault before any effect
+  // reads it. If a different account signs in on this tab, drop the previous
+  // account's keys from memory.
+  if (user?.id && currentVaultOwner !== user.id) {
+    if (currentVaultOwner) lockSession();
+    currentVaultOwner = user.id;
+    setVaultOwner(user.id);
+  }
 
   const refreshLock = useCallback(async () => {
     try {
@@ -88,7 +100,9 @@ export function useHavenSession() {
       setCircles([]);
       return;
     }
-    const inviter = await consumePendingInvite();
+    // Wait until this phone has its handle and name before answering an invite,
+    // or the inviter would save us as "Friend".
+    const inviter = (await loadIdentity()).handle ? await consumePendingInvite() : null;
     const [nextFriends, nextCircles, ident] = await Promise.all([
       loadFriends(),
       loadCircles(),
@@ -109,14 +123,16 @@ export function useHavenSession() {
           senderHandle: ident.handle,
           senderName: ident.displayName,
           senderPublicKey: getSessionKeys().publicKey,
+          inviteToken: inviter.token,
         },
       }).catch(() => undefined);
     }
   }, [user?.id]);
 
   useEffect(() => {
+    if (!user?.id) return;
     void refreshLock();
-  }, [refreshLock]);
+  }, [refreshLock, user?.id]);
 
   const profileQuery = useQuery({
     queryKey: ["haven", "profile", user?.id],
@@ -144,6 +160,7 @@ export function useHavenSession() {
   }, [profileQuery.data]);
 
   const pickingUp = useRef(new Set<string>());
+  const unreadable = useRef(new Set<string>());
 
   const inboxQuery = useQuery({
     queryKey: ["haven", "inbox", user?.id],
@@ -154,32 +171,46 @@ export function useHavenSession() {
 
   useEffect(() => {
     if (!unlocked || !inboxQuery.data?.length || !user) return;
-    // Pickup deletes the envelope on the server, so a picked-up payload must
-    // always be ingested, even if a newer poll has started meanwhile. Track
-    // in-flight ids so overlapping polls never pick up the same one twice.
-    const items = inboxQuery.data.filter((item) => !pickingUp.current.has(item.id));
+    // Download, decrypt and save each envelope, and only then let the server
+    // delete it. Anything that fails (locked vault, a key from another device)
+    // stays on the server and is skipped until the app restarts, so it is never
+    // lost. Envelopes arrive oldest first, so a "delete for everyone" can never
+    // be processed before the clip it deletes.
+    const items = inboxQuery.data.filter(
+      (item) => !pickingUp.current.has(item.id) && !unreadable.current.has(item.id),
+    );
     if (!items.length) return;
     for (const item of items) pickingUp.current.add(item.id);
     void (async () => {
       let newClips = 0;
       for (const item of items) {
         try {
-          const payload = await relayPickup(item.id);
+          if (!isUnlocked()) break;
+          const payload = await relayFetch(item.id);
           if (!payload) continue;
-          const stored = await ingestIncomingEnvelope({
-            id: payload.id,
-            senderId: payload.senderId,
-            recipientId: user.id,
-            wrappedKey: payload.wrappedKey,
-            iv: payload.iv,
-            ciphertext: payload.ciphertext,
-            poster: payload.poster,
-            ttlMode: payload.ttlMode,
-            createdAt: Date.parse(payload.createdAt) || Date.now(),
-          });
+          let stored: StoredVideo | null;
+          try {
+            stored = await ingestIncomingEnvelope({
+              id: payload.id,
+              senderId: payload.senderId,
+              recipientId: user.id,
+              wrappedKey: payload.wrappedKey,
+              iv: payload.iv,
+              ciphertext: payload.ciphertext,
+              poster: payload.poster,
+              ttlMode: payload.ttlMode,
+              createdAt: Date.parse(payload.createdAt) || Date.now(),
+            });
+          } catch (err) {
+            if (!isUnlocked()) break;
+            unreadable.current.add(item.id);
+            console.warn("Haven could not open a sealed envelope; leaving it on the server", err);
+            continue;
+          }
+          await relayAck(item.id);
           if (stored && isPlayable(stored.kind)) newClips += 1;
         } catch {
-          /* pickup is best-effort; next poll retries */
+          /* network hiccup: the next poll retries */
         } finally {
           pickingUp.current.delete(item.id);
         }
@@ -213,17 +244,31 @@ export function useHavenSession() {
     void flushOutbox();
     const onOnline = () => void flushOutbox();
     window.addEventListener("online", onOnline);
-    return () => window.removeEventListener("online", onOnline);
+    // Moving from cellular to Wi-Fi fires no "online" event, so also retry on
+    // connection changes and every minute for clips queued until Wi-Fi.
+    const conn = (navigator as Navigator & { connection?: EventTarget }).connection;
+    conn?.addEventListener?.("change", onOnline);
+    const every = window.setInterval(onOnline, 60_000);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      conn?.removeEventListener?.("change", onOnline);
+      window.clearInterval(every);
+    };
   }, [unlocked]);
 
   useEffect(() => {
     let timer: number | undefined;
     const onVis = () => {
-      if (!(lock?.hasPasscode || lock?.hasBiometric)) return;
       if (document.visibilityState === "hidden") {
         timer = window.setTimeout(() => {
-          lockSession();
-          setUnlocked(false);
+          // Read the lock settings fresh: they may have changed in You since this
+          // effect ran, and locking with no passcode or Face ID strands the user.
+          void getLockConfig().then((cfg) => {
+            setLock(cfg);
+            if (!(cfg?.hasPasscode || cfg?.hasBiometric)) return;
+            lockSession();
+            setUnlocked(false);
+          });
         }, 15_000);
       } else if (timer) {
         window.clearTimeout(timer);

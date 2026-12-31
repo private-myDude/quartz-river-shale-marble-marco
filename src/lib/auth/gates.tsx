@@ -119,8 +119,14 @@ export function UserButton() {
           disabled={signingOut}
           onClick={() => {
             setSigningOut(true);
-            // Success navigates away; on failure re-enable so it can be retried.
-            void signOut().catch(() => setSigningOut(false));
+            // Stop this phone getting the account's alerts (with names on the
+            // lock screen) after sign-out. Success navigates away; on failure
+            // re-enable so it can be retried.
+            void import("@/lib/haven/notify")
+              .then((m) => m.disablePush())
+              .catch(() => undefined)
+              .then(() => signOut())
+              .catch(() => setSigningOut(false));
           }}
           className="cursor-pointer text-sm underline-offset-4 opacity-70 hover:underline disabled:cursor-wait disabled:no-underline"
         >

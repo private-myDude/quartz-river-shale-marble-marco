@@ -3,6 +3,7 @@ import type { Circle, CircleMember, Friend } from "./types";
 
 const FRIENDS_KEY = "graph-friends";
 const CIRCLES_KEY = "graph-circles";
+const LEFT_CIRCLES_KEY = "graph-circles-left";
 const BLOCKS_KEY = "graph-blocks";
 const IDENTITY_KEY = "graph-identity";
 const OUTGOING_KEY = "graph-outgoing-ids";
@@ -19,6 +20,8 @@ export type PendingInvite = {
   publicKey: string | null;
   handle: string;
   displayName: string;
+  /** The invite link's token, echoed in our intro-ack so the inviter trusts it. */
+  token?: string;
 };
 
 export function suggestHandle(name: string): string {
@@ -99,6 +102,20 @@ export async function removeCircle(id: string): Promise<Circle[]> {
   return next;
 }
 
+/** Groups this phone left, declined or saw disbanded, so a late invite packet cannot bring them back. */
+export async function forgetCircle(id: string): Promise<Circle[]> {
+  const gone = (await unsealFromKv<string[]>(LEFT_CIRCLES_KEY)) ?? [];
+  if (!gone.includes(id)) gone.push(id);
+  if (gone.length > 300) gone.splice(0, gone.length - 300);
+  await sealToKv(LEFT_CIRCLES_KEY, gone);
+  return removeCircle(id);
+}
+
+export async function isForgottenCircle(id: string): Promise<boolean> {
+  const gone = (await unsealFromKv<string[]>(LEFT_CIRCLES_KEY)) ?? [];
+  return gone.includes(id);
+}
+
 export async function loadBlocks(): Promise<string[]> {
   return (await unsealFromKv<string[]>(BLOCKS_KEY)) ?? [];
 }
@@ -172,4 +189,19 @@ export function toCircleMembers(
     role: m.role === "owner" ? "owner" : "member",
     status: m.status === "invited" ? "invited" : "member",
   }));
+}
+
+const ISSUED_INVITES_KEY = "graph-issued-invites";
+
+/** Remember an invite link this phone created, so its acceptance can be trusted. */
+export async function rememberIssuedInvite(token: string): Promise<void> {
+  const rows = (await unsealFromKv<string[]>(ISSUED_INVITES_KEY)) ?? [];
+  if (!rows.includes(token)) rows.push(token);
+  await sealToKv(ISSUED_INVITES_KEY, rows.slice(-200));
+}
+
+export async function isIssuedInvite(token: string | undefined): Promise<boolean> {
+  if (!token) return false;
+  const rows = (await unsealFromKv<string[]>(ISSUED_INVITES_KEY)) ?? [];
+  return rows.includes(token);
 }

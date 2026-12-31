@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Mic, Plus, Users } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { decryptPoster, decryptVideo } from "@/lib/haven/vault";
+import { decryptPoster } from "@/lib/haven/vault";
 import type { StoredVideo } from "@/lib/haven/types";
 
 export function VideoOrb({
@@ -21,41 +21,30 @@ export function VideoOrb({
   group?: boolean;
   onClick: () => void;
 }) {
-  const [src, setSrc] = useState<string | null>(null);
+  // Home shows each person's latest clip as a still frame. Decrypting and
+  // looping every full clip at once could run an iPhone out of memory, and
+  // would quietly preview unwatched and view-once clips.
   const [poster, setPoster] = useState<string | null>(null);
   const isAudio = video?.kind === "audio";
 
   useEffect(() => {
-    let url: string | null = null;
     let posterUrl: string | null = null;
     let cancelled = false;
     if (!video || isAudio) {
-      setSrc(null);
       setPoster(null);
       return;
     }
-    void (async () => {
-      try {
-        const [clip, still] = await Promise.all([
-          decryptVideo(video.id).catch(() => null),
-          decryptPoster(video.id),
-        ]);
-        if (cancelled) return;
-        if (still) {
-          posterUrl = URL.createObjectURL(still);
-          setPoster(posterUrl);
-        }
-        if (clip) {
-          url = URL.createObjectURL(clip);
-          setSrc(url);
-        }
-      } catch {
-        if (!cancelled) setSrc(null);
-      }
-    })();
+    void decryptPoster(video.id)
+      .then((still) => {
+        if (cancelled || !still) return;
+        posterUrl = URL.createObjectURL(still);
+        setPoster(posterUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setPoster(null);
+      });
     return () => {
       cancelled = true;
-      if (url) URL.revokeObjectURL(url);
       if (posterUrl) URL.revokeObjectURL(posterUrl);
     };
   }, [video?.id, isAudio]);
@@ -75,16 +64,8 @@ export function VideoOrb({
             "transition-transform duration-200 group-active:scale-[0.96]",
           )}
         >
-          {src && !isAudio ? (
-            <video
-              src={src}
-              poster={poster ?? undefined}
-              className="size-full object-cover"
-              muted
-              playsInline
-              loop
-              autoPlay
-            />
+          {poster && !isAudio ? (
+            <img src={poster} alt="" className="size-full object-cover" />
           ) : (
             <span className="flex size-full items-center justify-center spec text-3xl font-medium text-mist">
               {self ? (
